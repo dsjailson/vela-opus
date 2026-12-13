@@ -3364,15 +3364,21 @@ function renderDYCardBody(pos,divData){
   // Deduplicar por dataPagamento+valor aproximado (evita mostrar 2x o mesmo evento)
   var combined=manuais.slice();
   brapi.forEach(function(b){
-    var dup=combined.some(function(m){return m.dataPagamento===b.dataPagamento&&Math.abs(m.valor-b.valor)<0.01;});
+    var tb=b.dataPagamento?Date.parse(b.dataPagamento+'T12:00:00'):NaN;
+    var dup=combined.some(function(m){
+      if(m.fonte!=='manual')return false;
+      var tm=m.dataPagamento?Date.parse(String(m.dataPagamento).slice(0,10)+'T12:00:00'):NaN;
+      return !isNaN(tb)&&!isNaN(tm)&&Math.abs(tm-tb)<=7*86400000;
+    });
     if(!dup)combined.push(b);
   });
   combined.sort(function(a,b){return(b.dataPagamento||b.dataCom||'').localeCompare(a.dataPagamento||a.dataCom||'');});
   var previstos=combined.filter(function(c){return c.previsto;});
   var historico=combined.filter(function(c){return!c.previsto;});
-  var total12m=historico.reduce(function(s,c){return s+(c.valor||0);},0);
+  var lim12=new Date();lim12.setFullYear(lim12.getFullYear()-1);var lim12s=lim12.toISOString().slice(0,10);
+  var total12m=historico.filter(function(c){return c.fonte==='manual'&&String(c.dataPagamento||'')>=lim12s;}).reduce(function(s,c){return s+(c.valor||0);},0);
   if(totalEl)totalEl.innerHTML='<span style="color:var(--amber);font-weight:700;font-size:12px">R$ '+fNum(total12m)+'</span><div style="font-size:8px;color:var(--muted2)">12m</div>';
-  function fmtDate(d){return d?new Date(d+'T12:00:00').toLocaleDateString('pt-BR'):'—';}
+  function fmtDate(d){var x=d?new Date(String(d).slice(0,10)+'T12:00:00'):null;return x&&!isNaN(x)?x.toLocaleDateString('pt-BR'):'—';}
   function fmtDataCom(h){
     var key=dataComKey(pos,h);
     var val=h.dataCom||dataComOverrides[key]||'';
@@ -3384,7 +3390,7 @@ function renderDYCardBody(pos,divData){
   var previstoHtml=previstos.length?('<div style="background:rgba(167,139,250,.06);border:1px solid rgba(167,139,250,.2);border-radius:8px;padding:9px 12px;margin-bottom:10px">'
     +'<div style="font-size:8px;color:var(--violet);text-transform:uppercase;letter-spacing:.1em;margin-bottom:6px">🔮 Próximo Previsto</div>'
     +previstos.slice(0,1).map(function(p){
-      return '<div style="display:flex;justify-content:space-between;font-size:10px"><span>Data Com: <strong>'+fmtDataCom(p)+'</strong></span><span>Pagamento: <strong>'+fmtDate(p.dataPagamento)+'</strong></span><span style="color:var(--violet)">R$ '+p.valor.toFixed(2)+'</span></div>';
+      return '<div style="display:flex;justify-content:space-between;font-size:10px"><span>Data Com: <strong>'+fmtDataCom(p)+'</strong></span><span>Pagamento: <strong>'+fmtDate(p.dataPagamento)+'</strong></span><span style="color:var(--violet)">R$ '+p.valor.toFixed(2)+'/cota</span></div>';
     }).join('')
     +'</div>'):'';
   var histRows=historico.slice(0,8).map(function(h){
@@ -3392,7 +3398,7 @@ function renderDYCardBody(pos,divData){
     return '<div style="display:flex;justify-content:space-between;align-items:center;padding:5px 0;border-bottom:1px solid var(--border);font-size:9.5px;gap:6px;flex-wrap:wrap">'
       +'<span style="color:var(--muted2);flex-shrink:0">Com: '+fmtDataCom(h)+'</span>'
       +'<span style="color:var(--text)">Pgto: '+fmtDate(h.dataPagamento)+fonteTag+'</span>'
-      +'<span style="color:var(--lime);font-weight:600;flex-shrink:0">+R$ '+fNum(h.valor)+'</span>'
+      +'<span style="color:var(--lime);font-weight:600;flex-shrink:0">+R$ '+fNum(h.valor)+(h.fonte==='brapi'?'<span style="font-size:7px;color:var(--muted2);font-weight:400">/cota</span>':'')+'</span>'
       +'</div>';
   }).join('');
   var emptyMsg=!historico.length?'<div style="font-size:10px;color:var(--muted2);padding:10px 0;text-align:center">Nenhum provento no período</div>':'';
@@ -3405,7 +3411,7 @@ function dataComKey(pos,h){
   if(h.fonte==='manual'&&h.id)return 'm:'+h.id;
   return 'b:'+pos.ticker+'|'+(h.dataPagamento||'')+'|'+(+h.valor||0).toFixed(2);
 }
-function fmtDateBR(d){return d?new Date(d+'T12:00:00').toLocaleDateString('pt-BR'):'—';}
+function fmtDateBR(d){var x=d?new Date(String(d).slice(0,10)+'T12:00:00'):null;return x&&!isNaN(x)?x.toLocaleDateString('pt-BR'):'—';}
 function openDataComEdit(el){
   var key=el.getAttribute('data-dckey');
   var val=el.getAttribute('data-dcval')||'';
@@ -3453,15 +3459,24 @@ async function fetchDividendsBrapi(ticker){
     var q=j&&j.results&&j.results[0];
     var raw=q&&(q.dividendsData&&q.dividendsData.cashDividends||q.dividends||[]);
     if(!raw||!raw.length){_divCache[ticker]=[];return [];}
+    // Brapi pode devolver 'YYYY-MM-DD', ISO com hora ('2026-12-14T00:00:00.000Z') ou 'DD/MM/YYYY' → normaliza para 'YYYY-MM-DD'
+    var nd=function(v){
+      if(!v)return null;var t=String(v).trim(),m;
+      if((m=/^(\d{4})-(\d{2})-(\d{2})/.exec(t)))return m[1]+'-'+m[2]+'-'+m[3];
+      if((m=/^(\d{2})\/(\d{2})\/(\d{4})/.exec(t)))return m[3]+'-'+m[2]+'-'+m[1];
+      return null;
+    };
+    var hoje=new Date().toISOString().slice(0,10);
     var parsed=raw.map(function(d){
+      var dc=nd(d.lastDatePrior||d.approvedOn),dp=nd(d.paymentDate);
       return{
-        dataCom:d.lastDatePrior||d.approvedOn||null,
-        dataPagamento:d.paymentDate||null,
+        dataCom:dc,
+        dataPagamento:dp,
         valor:+(d.rate||d.value||0),
         tipo:d.label||d.type||'Provento',
-        previsto:!d.paymentDate||new Date(d.paymentDate)>new Date()
+        previsto:!!dp&&dp>hoje
       };
-    }).filter(function(d){return d.valor>0;})
+    }).filter(function(d){return d.valor>0&&(d.dataPagamento||d.dataCom);})
       .sort(function(a,b){return(b.dataPagamento||b.dataCom||'').localeCompare(a.dataPagamento||a.dataCom||'');});
     _divCache[ticker]=parsed;
     return parsed;
